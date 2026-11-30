@@ -8,6 +8,7 @@ import {
   getRetentionQuerySettings,
   buildRetentionBreakdownSelects,
   buildRetentionFirstTimeCteSql,
+  getRetentionRawEventsTable,
   buildRetentionMeasureIntervalSelect,
   getConcreteEventNameWhereClause,
   getRetentionElapsedIntervalExpression,
@@ -435,6 +436,23 @@ describe('chart retention utils', () => {
         'properties.value_inr'
       )
     ).toBe("toFloat64OrNull(toString(properties['value_inr']))");
+  });
+
+  it('reads events_all only for acquisition-cost reports', () => {
+    expect(getRetentionRawEventsTable(true)).toBe('events_all');
+    expect(getRetentionRawEventsTable(false)).toBe('events');
+  });
+
+  it('builds the first-time-ever CTE over the given table', () => {
+    expect(
+      buildRetentionFirstTimeCteSql({
+        projectId: 'project_1',
+        eventPredicate: "name = 'Application Installed'",
+        startExpression: "toDate('2026-03-01', 'Asia/Kolkata')",
+        endExpression: "toDate('2026-04-01', 'Asia/Kolkata')",
+        table: getRetentionRawEventsTable(true),
+      })
+    ).toContain('min(created_at) AS first_created_at FROM events_all WHERE');
   });
 
   it('builds first-time-ever CTE SQL over all historical events', () => {

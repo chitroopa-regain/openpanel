@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildBookedRevenueQuery,
+  buildCohortOsQuery,
   attachAcquisitionCost,
   buildExternalInstallsQuery,
   buildSpendFilter,
@@ -973,5 +975,39 @@ describe('store revenue columns', () => {
     };
     expect(withStore.rows.map(strip)).toEqual(base.rows.map(strip));
     expect(withStore.attributedSpend).toBe(base.attributedSpend);
+  });
+});
+
+describe('events_all for acquisition-cost reads', () => {
+  const booked = {
+    projectId: 'regain-app',
+    eventNames: ['Server: Purchase'],
+    propertyKey: 'value_inr',
+    startDay: '2025-11-01',
+    endDayExclusive: '2026-03-12',
+    timezone: 'Asia/Kolkata',
+  };
+  const os = {
+    projectId: 'regain-app',
+    eventNames: ['Application Installed'],
+    startDay: '2026-03-01',
+    endDay: '2026-11-30',
+    timezone: 'Asia/Kolkata',
+  };
+
+  it('booked revenue and OS mix read events unless a table is given', () => {
+    const bookedSql = buildBookedRevenueQuery(booked);
+    expect(bookedSql.match(/FROM events WHERE/g)).toHaveLength(2);
+    expect(bookedSql).not.toContain('events_all');
+    expect(buildCohortOsQuery(os)).toContain('FROM events\n');
+  });
+
+  it('both halves of booked revenue and the OS mix read the given table', () => {
+    const bookedSql = buildBookedRevenueQuery({ ...booked, table: 'events_all' });
+    expect(bookedSql.match(/FROM events_all WHERE/g)).toHaveLength(2);
+    expect(bookedSql).not.toMatch(/FROM events WHERE/);
+    expect(buildCohortOsQuery({ ...os, table: 'events_all' })).toContain(
+      'FROM events_all\n'
+    );
   });
 });

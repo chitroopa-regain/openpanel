@@ -518,18 +518,30 @@ export function getRetentionMeasurePropertyExpression(
   return `toFloat64OrNull(toString(${getSelectPropertyKey(property)}))`;
 }
 
+/**
+ * Raw-event table for retention legs that cannot use cohort_events_mv.
+ * Acquisition-cost reports show cohorts back to tracking start, older than
+ * `events` keeps, so they read `events_all` (events plus the retained months);
+ * every other report stays on `events`.
+ */
+export function getRetentionRawEventsTable(acquisitionCost: boolean) {
+  return acquisitionCost ? TABLE_NAMES.events_all : TABLE_NAMES.events;
+}
+
 export function buildRetentionFirstTimeCteSql({
   projectId,
   eventPredicate,
   startExpression,
   endExpression,
+  table = TABLE_NAMES.events,
 }: {
   projectId: string;
   eventPredicate: string;
   startExpression: string;
   endExpression: string;
+  table?: string;
 }) {
-  return `SELECT profile_id AS ft_profile_id, min(created_at) AS first_created_at FROM ${TABLE_NAMES.events} WHERE project_id = ${sqlstring.escape(projectId)} AND ${eventPredicate} GROUP BY ft_profile_id HAVING first_created_at >= ${startExpression} AND first_created_at <= ${endExpression}`;
+  return `SELECT profile_id AS ft_profile_id, min(created_at) AS first_created_at FROM ${table} WHERE project_id = ${sqlstring.escape(projectId)} AND ${eventPredicate} GROUP BY ft_profile_id HAVING first_created_at >= ${startExpression} AND first_created_at <= ${endExpression}`;
 }
 
 export function buildRetentionMeasureIntervalSelect({

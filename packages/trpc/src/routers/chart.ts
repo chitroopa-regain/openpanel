@@ -113,6 +113,7 @@ import {
   aggregateRetentionRowsByDisplayInterval,
   buildRetentionBreakdownSelects,
   buildRetentionFirstTimeCteSql,
+  getRetentionRawEventsTable,
   buildRetentionMeasureIntervalSelect,
   buildRoasRevenueSelects,
   getConcreteEventNameWhereClause,
@@ -1881,11 +1882,12 @@ export const chartRouter = createTRPCRouter({
         isRetentionPropertyMeasure(retentionMetric) ||
         needsEventsTable(secondEventFilters) ||
         needsEventsTable(secondComponentFilters);
+      const rawEventsTable = getRetentionRawEventsTable(acquisitionCostEnabled);
       const firstEventTable = useEventsFirst
-        ? TABLE_NAMES.events
+        ? rawEventsTable
         : TABLE_NAMES.cohort_events_mv;
       const secondEventTable = useEventsSecond
-        ? TABLE_NAMES.events
+        ? rawEventsTable
         : TABLE_NAMES.cohort_events_mv;
 
       // Build profile JOIN clause (only needed for profile.* filters)
@@ -2055,6 +2057,7 @@ export const chartRouter = createTRPCRouter({
               eventPredicate: firstWhereClause,
               startExpression: firstTimeStartExpression,
               endExpression: firstTimeEndExpression,
+              table: rawEventsTable,
             })}),`
           : '';
         const secondEventFirstTimeCte = secondEventFirstTimeFilter
@@ -2063,6 +2066,7 @@ export const chartRouter = createTRPCRouter({
               eventPredicate: secondWhereClause,
               startExpression: firstTimeStartExpression,
               endExpression: secondTimeEndExpression,
+              table: rawEventsTable,
             })}),`
           : '';
         const firstEventFirstTimeJoin = firstEventFirstTimeFilter
@@ -2292,6 +2296,7 @@ export const chartRouter = createTRPCRouter({
                 startDay,
                 endDay,
                 timezone,
+                table: rawEventsTable,
               })
             ),
             Promise.all(
@@ -2347,6 +2352,7 @@ export const chartRouter = createTRPCRouter({
                     startDay,
                     endDayExclusive: trackingStart,
                     timezone,
+                    table: rawEventsTable,
                   })
                 )
               : [];

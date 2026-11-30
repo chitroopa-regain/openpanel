@@ -47,6 +47,9 @@ class CustomLogger implements Logger {
 
 export const TABLE_NAMES = {
   events: 'events',
+  // View: events UNION ALL events_retained for the months whose events
+  // partition the retention job dropped. Acquisition-cost reports only.
+  events_all: 'events_all',
   profiles: 'profiles',
   profile_traits: 'profile_traits',
   alias: 'profile_aliases',

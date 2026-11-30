@@ -350,6 +350,7 @@ export function buildBookedRevenueQuery({
   startDay,
   endDayExclusive,
   timezone,
+  table = 'events',
 }: {
   projectId: string;
   eventNames: string[];
@@ -357,18 +358,19 @@ export function buildBookedRevenueQuery({
   startDay: string;
   endDayExclusive: string;
   timezone: string;
+  table?: string;
 }) {
   const tz = sqlstring.escape(timezone);
   const window = `created_at >= toDateTime64(toDate(${sqlstring.escape(startDay)}), 3, ${tz}) AND created_at < toDateTime64(toDate(${sqlstring.escape(endDayExclusive)}), 3, ${tz})`;
   const project = `project_id = ${sqlstring.escape(projectId)}`;
   return `SELECT toString(bd) AS day, sum(v) AS revenue FROM (
   SELECT toDate(created_at, ${tz}) AS bd, toFloat64OrZero(properties['revenue_inr']) AS v
-  FROM events WHERE ${project} AND name = ${sqlstring.escape(HISTORIC_PURCHASE_EVENT)} AND ${window}
+  FROM ${table} WHERE ${project} AND name = ${sqlstring.escape(HISTORIC_PURCHASE_EVENT)} AND ${window}
   UNION ALL
   SELECT bd, v FROM (
     SELECT toDate(created_at, ${tz}) AS bd, toFloat64OrZero(properties[${sqlstring.escape(propertyKey)}]) AS v,
       row_number() OVER (PARTITION BY if(properties['transaction_id'] = '', toString(id), properties['transaction_id']) ORDER BY created_at) AS rn
-    FROM events WHERE ${project} AND name IN (${eventNames.map((n) => sqlstring.escape(n)).join(', ')}) AND ${window}
+    FROM ${table} WHERE ${project} AND name IN (${eventNames.map((n) => sqlstring.escape(n)).join(', ')}) AND ${window}
   ) WHERE rn = 1
 ) GROUP BY bd`;
 }
@@ -380,16 +382,18 @@ export function buildCohortOsQuery({
   startDay,
   endDay,
   timezone,
+  table = 'events',
 }: {
   projectId: string;
   eventNames: string[];
   startDay: string;
   endDay: string;
   timezone: string;
+  table?: string;
 }) {
   const tz = sqlstring.escape(timezone);
   return `SELECT lower(os) AS os, count() AS events
-FROM events
+FROM ${table}
 WHERE project_id = ${sqlstring.escape(projectId)}
   AND name IN (${eventNames.map((n) => sqlstring.escape(n)).join(', ')})
   AND created_at >= toDateTime(${sqlstring.escape(`${startDay} 00:00:00`)}, ${tz})
