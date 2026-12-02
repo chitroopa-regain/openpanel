@@ -2079,13 +2079,16 @@ export const chartRouter = createTRPCRouter({
         const breakdownSelectClause = breakdownSelects.length
           ? `,\n            ${breakdownSelects.join(',\n            ')}`
           : '';
-        const cohortUsersGroupBy = breakdownSelects.length
-          ? 'GROUP BY userID, project_id, cohort_interval'
-          : '';
+        // One row per (user, cohort interval), with or without breakdowns.
+        // Without this GROUP BY a user with N start events in the same
+        // interval (e.g. 3 "Install: Attributed" in September) joins every
+        // return event N times, so property_sum / property_average counted
+        // their revenue N times while the distinct-user counts stayed right.
+        const cohortUsersGroupBy = 'GROUP BY userID, project_id, cohort_interval';
         const cohortIntervalSelect = toStartOfCohortInterval('e.created_at');
         const displayIntervalSelect = breakdownSelects.length
           ? `any(${toStartOfInterval(cohortIntervalSelect)})`
-          : toStartOfInterval('e.created_at');
+          : `any(${toStartOfInterval('e.created_at')})`;
         const topBreakdownsCtes = breakdownAliases.length
           ? `top_breakdowns AS (
             SELECT ${breakdownAliases.join(', ')}, count() AS breakdown_users
