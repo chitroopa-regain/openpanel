@@ -169,7 +169,7 @@ async function capture(r: any, period: { startDate: string; endDate: string }, t
   });
   const withs = [...built.firstTimeCtes, ...built.traitCtes].map((c: any) => `${c.name} AS (${c.sql})`);
   withs.push(`session_funnel AS (${built.query.toSQL()})`);
-  out.drill = `WITH ${withs.join(', ')} SELECT count() AS n, groupBitXor(cityHash64(profile_id)) AS h FROM (SELECT profile_id, max(level) AS level FROM session_funnel WHERE level != 0 GROUP BY profile_id) WHERE level >= ${eventSeries.length}`;
+  out.drill = `WITH ${withs.join(', ')} SELECT count() AS n, groupBitXor(cityHash64(profile_id)) AS h FROM (SELECT profile_id, max(level) AS max_level FROM session_funnel WHERE level != 0 GROUP BY profile_id) WHERE max_level >= ${eventSeries.length}`;
   return out;
 }
 

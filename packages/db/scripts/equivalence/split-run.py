@@ -30,7 +30,7 @@ def ch(sql, tz, tag):
     qid = f"eqsplit-{uuid.uuid4()}"
     body = sql.rstrip().rstrip(";") + "\nFORMAT JSONCompact"
     cmd = CH_CMD + [
-        "--readonly=2", "--max_threads=8", "--max_execution_time=120",
+        "--database=openpanel", "--readonly=2", "--max_threads=8", "--max_execution_time=120",
         f"--session_timezone={tz}", f"--log_comment={tag}", f"--query_id={qid}",
     ]
     t0 = time.time()
