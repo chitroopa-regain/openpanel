@@ -1199,12 +1199,19 @@ export class FunnelService {
 
     const query = clix(this.client, timezone)
       .select(selects)
-      .from(eventsSource, false)
-      .where('project_id', '=', projectId)
-      .rawWhere(
-        `${col('created_at')} >= toDateTime(${escapedStart}) AND ${col('created_at')} <= addSeconds(toDateTime(${escapedEnd}), ${funnelWindowSeconds})`
-      )
-      .where('name', 'IN', allEventNames)
+      .from(eventsSource, false);
+    // The split arms already carry the project / time / name / identified
+    // filters. Repeating them on the union cost ~20% more CPU on prod
+    // (3 Dec), so they stay on the plain read only.
+    if (!propertiesSplit) {
+      query
+        .where('project_id', '=', projectId)
+        .rawWhere(
+          `${col('created_at')} >= toDateTime(${escapedStart}) AND ${col('created_at')} <= addSeconds(toDateTime(${escapedEnd}), ${funnelWindowSeconds})`
+        )
+        .where('name', 'IN', allEventNames);
+    }
+    query
       .rawWhere(eligibilityClause ?? '1 = 1')
       // When trait CTEs are joined, group by the qualified column (the select
       // aliases it back to the bare name, so downstream refs still work).
@@ -1250,7 +1257,7 @@ export class FunnelService {
 
     // In profile mode, only include identified users to avoid
     // double-counting anonymous device_id-based profiles.
-    if (groupBy === 'profile_id') {
+    if (groupBy === 'profile_id' && !propertiesSplit) {
       query.rawWhere(
         needsQualify
           ? 'events.profile_id != events.device_id'
@@ -2844,54 +2851,14 @@ export class FunnelService {
     });
     const eligibilityFilter = eligibilityClause ? `AND ${eligibilityClause}` : '';
 
-    // The summed property is read on the last step's rows; breakdowns on the
-    // breakdown step's rows (argMaxIf) or every row (GROUP BY) — mirrors
-    // prop_vals and prop_bd below.
-    const propBdStep =
-      breakdownStep === undefined
-        ? undefined
-        : stepConditions[breakdownStep] !== undefined
-          ? breakdownStep
-          : 0;
-    const propertiesSplit =
-      eventSeries && eventSeries.length === stepConditions.length
-        ? planFunnelPropertiesSplit({
-            eventSeries,
-            stepConditions,
-            allEventNames,
-            gatedReads: [
-              {
-                expr: getSelectPropertyKey(propertyKey),
-                step: stepConditions.length - 1,
-              },
-              ...breakdowns.map((b) => ({
-                expr: getTraitBreakdownDescriptor(b.name)
-                  ? ''
-                  : getSelectPropertyKey(b.name),
-                step: propBdStep,
-              })),
-            ],
-          })
-        : null;
-    const eventsSource = propertiesSplit
-      ? buildSplitEventsSource({
-          plan: propertiesSplit,
-          projectId,
-          startDate,
-          endDate,
-          funnelWindowSeconds,
-          identifiedOnly: groupBy === 'profile_id',
-        })
-      : TABLE_NAMES.events;
-    const eventsTable = propertiesSplit
-      ? `${eventsSource} AS events`
-      : TABLE_NAMES.events;
+    // No FUNNEL_PROPERTIES_SPLIT here: on prod (3 Dec, 12 regional-board
+    // runs) the split read 20% less but cost 12% more CPU and 48% more time.
 
     // Step 1 CTE — stays anchored to the report window.
     ctes.push(`step_1 AS (
       SELECT ${entityKey},
         min(created_at) as step_1_ts
-      FROM ${eventsTable}
+      FROM ${TABLE_NAMES.events}
       WHERE project_id = ${sqlstring.escape(projectId)}
         AND created_at BETWEEN toDateTime(${sqlstring.escape(startDate)}) AND toDateTime(${sqlstring.escape(endDate)})
         AND name IN (${nameList})
@@ -2910,7 +2877,7 @@ export class FunnelService {
         SELECT prev.${entityKey} as ${entityKey},
           min(e.created_at) as ${currCte}_ts
         FROM ${prevCte} prev
-        JOIN ${eventsSource} e ON e.${entityKey} = prev.${entityKey}
+        JOIN ${TABLE_NAMES.events} e ON e.${entityKey} = prev.${entityKey}
         JOIN step_1 s1 ON s1.${entityKey} = prev.${entityKey}
         WHERE e.project_id = ${sqlstring.escape(projectId)}
           AND e.created_at BETWEEN toDateTime(${sqlstring.escape(startDate)}) AND ${escapedExtendedEnd}
@@ -2993,7 +2960,7 @@ export class FunnelService {
       ctes.push(`prop_bd AS (
         SELECT e.${entityKey} AS ${entityKey}
           ${bdExprs.length > 0 ? `, ${bdExprs.join(', ')}` : ''}
-        FROM ${eventsSource} AS e
+        FROM ${TABLE_NAMES.events} AS e
           ${traitJoins}
         WHERE e.project_id = ${sqlstring.escape(projectId)}
           AND e.created_at BETWEEN toDateTime(${sqlstring.escape(startDate)}) AND ${escapedExtendedEnd}
@@ -3015,7 +2982,7 @@ export class FunnelService {
           e.created_at = ls.${lastStepCte}_ts AND (${lastStepCondition})
         ) as prop_value
       FROM ${lastStepCte} ls
-      JOIN ${eventsSource} e ON e.${entityKey} = ls.${entityKey}
+      JOIN ${TABLE_NAMES.events} e ON e.${entityKey} = ls.${entityKey}
       WHERE e.project_id = ${sqlstring.escape(projectId)}
         AND e.created_at BETWEEN toDateTime(${sqlstring.escape(startDate)}) AND ${escapedExtendedEnd}
         AND e.name IN (${nameList})
@@ -3048,7 +3015,7 @@ export class FunnelService {
 
     const rows = await chQuery<Record<string, any>>(sql, {
       session_timezone: timezone,
-      log_comment: funnelLogComment('funnel-props', propertiesSplit !== null),
+      log_comment: funnelLogComment('funnel-props', false),
     });
 
     if (breakdowns.length === 0) {

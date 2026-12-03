@@ -191,7 +191,7 @@ describe('FUNNEL_PROPERTIES_SPLIT', () => {
     expect(sql.startsWith(`(SELECT * ${NARROW}`)).toBe(true);
   });
 
-  it('on: property stats keep the last step (summed property) whole', async () => {
+  it('on: property stats stay unsplit', async () => {
     process.env.FUNNEL_PROPERTIES_SPLIT = '1';
     const plain = steps.map((s: any) => ({ ...s, filters: [] }));
     await svc.getFunnelPropertyStats({
@@ -222,12 +222,16 @@ describe('FUNNEL_PROPERTIES_SPLIT', () => {
       eventSeries: plain,
     });
     delete process.env.OP_FUNNEL_MV_DISABLED;
-    const sql = state.chQueries.at(-1)!;
-    expect(sql).toContain("name IN ('Server: Purchase') AND profile_id != device_id UNION ALL");
-    expect(sql).toContain(
-      "name IN ('Install: Attributed', 'Subscription: Paywall Viewed') AND profile_id != device_id)"
-    );
-    // step_1, step_2, step_3 joins, prop_vals: four reads, all split.
-    expect(sql.split(NARROW).length - 1).toBe(4);
+    // Property stats never split (slower on prod, 3 Dec).
+    expect(state.chQueries.at(-1)).not.toContain('UNION ALL');
+  });
+
+  it('on: the union carries the filters once, in its arms', () => {
+    process.env.FUNNEL_PROPERTIES_SPLIT = '1';
+    const sql = cte().query.toSQL();
+    const outer = sql.slice(sql.indexOf(') AS events'));
+    expect(outer).not.toContain("project_id = 'regain-app'");
+    expect(outer).not.toContain('profile_id != device_id');
+    expect(outer).not.toContain('name IN');
   });
 });
