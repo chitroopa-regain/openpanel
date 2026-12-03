@@ -159,7 +159,22 @@ def main():
                 rec["parts"][part] = {"error": str(ex)[:400]}
                 continue
             diffs = compare(part, rows(ra, ca), rows(rb, cb), noise)
-            rec["parts"][part] = {"old_s": round(ta, 2), "new_s": round(tb, 2), "rows": len(ra), "qid_old": qa, "qid_old2": q2, "qid_new": qb, "diffs": [str(d) for d in diffs[:5]]}
+            noisy = False
+            if diffs and part in ("funnel", "funnel_overall"):
+                # argMaxIf breakdowns pick arbitrarily between rows with the same
+                # created_at, so the old SQL can disagree with itself. Rerun it:
+                # if it does, accept the new result when every level's total
+                # matches (only the tie-broken labels moved).
+                ra2, ca2, _, q2 = ch(old, e["timezone"], f"eqsplit:{part}:old2")
+                if compare(part, rows(ra, ca), rows(ra2, ca2)):
+                    def tot(rs):
+                        out = collections.defaultdict(float)
+                        for r in rs:
+                            out[r["level"]] += r["count"]
+                        return dict(out)
+                    if tot(rows(ra, ca)) == tot(rows(rb, cb)) == tot(rows(ra2, ca2)):
+                        noisy, diffs = True, []
+            rec["parts"][part] = {"old_s": round(ta, 2), "new_s": round(tb, 2), "rows": len(ra), "qid_old": qa, "qid_old2": q2, "qid_new": qb, "tie_noise": noisy, "diffs": [str(d) for d in diffs[:5]]}
             if diffs:
                 rec["ok"] = False
         if not rec["parts"]:
@@ -168,7 +183,7 @@ def main():
         bad += 0 if rec["ok"] else 1
         status = "OK  " if rec["ok"] else "DIFF"
         summary = "  ".join(
-            f"{k}:" + ("same-sql" if v.get("same_sql") else "ERR" if v.get("error") else f"{v['old_s']}→{v['new_s']}s" + (f" {len(v['diffs'])}d" if v["diffs"] else ""))
+            f"{k}:" + ("same-sql" if v.get("same_sql") else "ERR" if v.get("error") else f"{v['old_s']}→{v['new_s']}s" + (" tie-noise" if v.get("tie_noise") else "") + (f" {len(v['diffs'])}d" if v["diffs"] else ""))
             for k, v in rec["parts"].items()
         )
         print(f"{status} {rec['window']:5} {rec['id'][:8]} {rec['name'][:48]:48} {summary}", flush=True)

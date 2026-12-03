@@ -2003,46 +2003,15 @@ export class FunnelService {
     // endDate. See the matching comment in getFunnelPropertySums.
     const escapedExtendedEnd = `addSeconds(toDateTime(${sqlstring.escape(endDate)}), ${funnelWindowSeconds})`;
 
-    // Breakdowns read the breakdown step's rows (argMaxIf), or every row in
-    // GROUP BY mode — mirrors timing_bd below.
-    const timingBdStep =
-      breakdownStep === undefined
-        ? undefined
-        : stepConditions[breakdownStep] !== undefined
-          ? breakdownStep
-          : 0;
-    const propertiesSplit = eventSeries
-      ? planFunnelPropertiesSplit({
-          eventSeries,
-          stepConditions,
-          allEventNames,
-          gatedReads: breakdowns.map((b) => ({
-            expr: getTraitBreakdownDescriptor(b.name)
-              ? ''
-              : getSelectPropertyKey(b.name),
-            step: timingBdStep,
-          })),
-        })
-      : null;
-    const eventsSource = propertiesSplit
-      ? buildSplitEventsSource({
-          plan: propertiesSplit,
-          projectId,
-          startDate,
-          endDate,
-          funnelWindowSeconds,
-          identifiedOnly: groupBy === 'profile_id',
-        })
-      : TABLE_NAMES.events;
-    const eventsTable = propertiesSplit
-      ? `${eventsSource} AS events`
-      : TABLE_NAMES.events;
-
+    // No FUNNEL_PROPERTIES_SPLIT here: measured on prod (3 Dec, regional
+    // board funnel fd72d6bc) the split left this query's bytes unchanged
+    // (13 GiB; its cost is the step_N join ladder, not `properties`) and
+    // pushed it from 5.9 GiB to the 6 GiB memory cap.
     // Step 1 CTE (no breakdown columns — timing CTEs are entity-scoped)
     ctes.push(`step_1 AS (
       SELECT ${entityKey},
         min(created_at) as step_1_ts
-      FROM ${eventsTable}
+      FROM ${TABLE_NAMES.events}
       WHERE project_id = ${sqlstring.escape(projectId)}
         AND created_at BETWEEN toDateTime(${sqlstring.escape(startDate)}) AND toDateTime(${sqlstring.escape(endDate)})
         AND name IN (${nameList})
@@ -2059,7 +2028,7 @@ export class FunnelService {
         SELECT prev.${entityKey} as ${entityKey},
           min(e.created_at) as ${currCte}_ts
         FROM ${prevCte} prev
-        JOIN ${eventsSource} e ON e.${entityKey} = prev.${entityKey}
+        JOIN ${TABLE_NAMES.events} e ON e.${entityKey} = prev.${entityKey}
         JOIN step_1 s1 ON s1.${entityKey} = prev.${entityKey}
         WHERE e.project_id = ${sqlstring.escape(projectId)}
           AND e.created_at BETWEEN toDateTime(${sqlstring.escape(startDate)}) AND ${escapedExtendedEnd}
@@ -2158,7 +2127,7 @@ export class FunnelService {
       ctes.push(`timing_bd AS (
         SELECT e.${entityKey} AS ${entityKey}
           ${bdExprs.length > 0 ? `, ${bdExprs.join(', ')}` : ''}
-        FROM ${eventsSource} AS e
+        FROM ${TABLE_NAMES.events} AS e
           ${traitJoins}
         WHERE e.project_id = ${sqlstring.escape(projectId)}
           AND e.created_at BETWEEN toDateTime(${sqlstring.escape(startDate)}) AND ${escapedExtendedEnd}
@@ -2207,7 +2176,7 @@ export class FunnelService {
 
     const rows = await chQuery<Record<string, any>>(sql, {
       session_timezone: timezone,
-      log_comment: funnelLogComment('funnel-timing', propertiesSplit !== null),
+      log_comment: funnelLogComment('funnel-timing', false),
     });
 
     if (breakdowns.length === 0) {
