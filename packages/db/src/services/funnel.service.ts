@@ -309,6 +309,127 @@ export function funnelStepsShareEventName(
 }
 
 /**
+ * `properties` holds ~94% of the bytes in `events`, yet a funnel only needs it
+ * on the rows of the steps whose filters (or breakdown / summed property) read
+ * it. With FUNNEL_PROPERTIES_SPLIT=1 the raw-events funnel queries read the
+ * events table as two UNION ALL arms split by event name: the names that need
+ * `properties` keep it, every other name gets an empty map. Every step
+ * condition is gated on its own event names, so on a row of another name it
+ * is false whatever `properties` holds; the results are unchanged.
+ * Off (the default), every query is byte-identical to the unsplit SQL.
+ */
+export function isFunnelPropertiesSplitEnabled(): boolean {
+  return process.env.FUNNEL_PROPERTIES_SPLIT === '1';
+}
+
+/** query_log tag for a funnel query: v1 = split off, v2 = split applied. */
+export function funnelLogComment(
+  kind: 'funnel' | 'funnel-timing' | 'funnel-props' | 'funnel-drill',
+  split: boolean
+): string {
+  if (split) return `${kind}:v2`;
+  return isFunnelPropertiesSplitEnabled() ? `${kind}:v2-nosplit` : `${kind}:v1`;
+}
+
+// Deliberately broad: any mention (a filter, a wildcard mapExtractKeyLike,
+// profile.properties) counts as a read, which only ever keeps more names whole.
+const READS_PROPERTIES = /properties/i;
+
+function stepEventNames(step: ResolvedFunnelStep): string[] {
+  return step.customEventComponents
+    ? step.customEventComponents.map((component) => component.eventName)
+    : [step.name];
+}
+
+/**
+ * Decide which event names must keep `properties`. Returns null (read the
+ * table as today) when nothing would be gained or a read cannot be tied to
+ * one step's rows.
+ *
+ * @param stepConditions per-step SQL, each gated on that step's event names
+ * @param gatedReads row expressions evaluated only where step `step`'s
+ *   condition holds (argMaxIf breakdowns, the summed property). `step`
+ *   undefined = evaluated on every row (GROUP BY breakdowns): if such an
+ *   expression reads properties, no split.
+ */
+export function planFunnelPropertiesSplit({
+  eventSeries,
+  stepConditions,
+  allEventNames,
+  gatedReads = [],
+}: {
+  eventSeries: ResolvedFunnelStep[];
+  stepConditions: string[];
+  allEventNames: string[];
+  gatedReads?: { expr: string; step: number | undefined }[];
+}): { fullNames: string[]; narrowNames: string[] } | null {
+  if (!isFunnelPropertiesSplitEnabled()) return null;
+  if (eventSeries.length === 0 || eventSeries.length !== stepConditions.length) {
+    return null;
+  }
+  const full = new Set<string>();
+  for (const [index, condition] of stepConditions.entries()) {
+    if (READS_PROPERTIES.test(condition)) {
+      for (const name of stepEventNames(eventSeries[index]!)) full.add(name);
+    }
+  }
+  for (const { expr, step } of gatedReads) {
+    if (!READS_PROPERTIES.test(expr)) continue;
+    const gatingStep = step === undefined ? undefined : eventSeries[step];
+    if (!gatingStep) return null;
+    for (const name of stepEventNames(gatingStep)) full.add(name);
+  }
+  const names = uniq(allEventNames);
+  const narrowNames = names.filter((name) => !full.has(name));
+  if (narrowNames.length === 0) return null;
+  return {
+    fullNames: names.filter((name) => full.has(name)),
+    narrowNames,
+  };
+}
+
+/**
+ * The events table as a parenthesised UNION ALL, to use in place of
+ * `events` in a FROM / JOIN (the caller adds the alias). Each arm repeats the
+ * scan's own project / time / name / identified filters so it prunes by the
+ * primary key on its own; the caller's WHERE stays as it is.
+ */
+export function buildSplitEventsSource({
+  plan,
+  projectId,
+  startDate,
+  endDate,
+  funnelWindowSeconds,
+  identifiedOnly,
+}: {
+  plan: { fullNames: string[]; narrowNames: string[] };
+  projectId: string;
+  startDate: string;
+  endDate: string;
+  funnelWindowSeconds: number;
+  identifiedOnly: boolean;
+}): string {
+  const where = (names: string[]) =>
+    [
+      `project_id = ${sqlstring.escape(projectId)}`,
+      `created_at >= toDateTime(${sqlstring.escape(startDate)})`,
+      `created_at <= addSeconds(toDateTime(${sqlstring.escape(endDate)}), ${funnelWindowSeconds})`,
+      `name IN (${names.map((name) => sqlstring.escape(name)).join(', ')})`,
+      ...(identifiedOnly ? ['profile_id != device_id'] : []),
+    ].join(' AND ');
+  const arms: string[] = [];
+  if (plan.fullNames.length > 0) {
+    arms.push(
+      `SELECT * FROM ${TABLE_NAMES.events} WHERE ${where(plan.fullNames)}`
+    );
+  }
+  arms.push(
+    `SELECT * REPLACE (CAST(map(), 'Map(String, String)') AS properties) FROM ${TABLE_NAMES.events} WHERE ${where(plan.narrowNames)}`
+  );
+  return `(${arms.join(' UNION ALL ')})`;
+}
+
+/**
  * Resolves a series array (which may contain custom events) into
  * ResolvedFunnelStep[] that the funnel query builder can consume.
  */
@@ -903,6 +1024,7 @@ export class FunnelService {
     traitDescriptors = new Map(),
     expectProfilesFinalJoin = false,
     audiencePredicate = null,
+    additionalSelectsStep,
   }: {
     projectId: string;
     startDate: string;
@@ -933,6 +1055,13 @@ export class FunnelService {
      * Applied as SESSION ELIGIBILITY, never as a row filter — see below.
      */
     audiencePredicate?: string | null;
+    /**
+     * The step whose condition gates every additionalSelect (argMaxIf
+     * breakdowns). Undefined = the selects read every row (GROUP BY
+     * breakdowns), so a select that reads `properties` turns the
+     * FUNNEL_PROPERTIES_SPLIT off for this query.
+     */
+    additionalSelectsStep?: number;
   }) {
     // Build first-time-ever CTEs and JOIN aliases for steps that have firstTimeFilter
     const firstTimeCteAliases: string[] = [];
@@ -1048,9 +1177,29 @@ export class FunnelService {
       qualifyPredicate: qualify,
     });
 
+    const propertiesSplit = planFunnelPropertiesSplit({
+      eventSeries,
+      stepConditions: funnels,
+      allEventNames,
+      gatedReads: additionalSelects.map((expr) => ({
+        expr,
+        step: additionalSelectsStep,
+      })),
+    });
+    const eventsSource = propertiesSplit
+      ? `${buildSplitEventsSource({
+          plan: propertiesSplit,
+          projectId,
+          startDate,
+          endDate,
+          funnelWindowSeconds,
+          identifiedOnly: groupBy === 'profile_id',
+        })} AS events`
+      : TABLE_NAMES.events;
+
     const query = clix(this.client, timezone)
       .select(selects)
-      .from(TABLE_NAMES.events, false)
+      .from(eventsSource, false)
       .where('project_id', '=', projectId)
       .rawWhere(
         `${col('created_at')} >= toDateTime(${escapedStart}) AND ${col('created_at')} <= addSeconds(toDateTime(${escapedEnd}), ${funnelWindowSeconds})`
@@ -1122,7 +1271,12 @@ export class FunnelService {
       });
     }
 
-    return { query, firstTimeCtes, traitCtes };
+    return {
+      query,
+      firstTimeCtes,
+      traitCtes,
+      propertiesSplit: propertiesSplit !== null,
+    };
   }
 
   buildSessionsCte({
@@ -1468,6 +1622,7 @@ export class FunnelService {
     let funnelCte: ReturnType<typeof clix> | string;
     let firstTimeCtes: { name: string; sql: string }[];
     let traitCtes: { name: string; sql: string }[];
+    let funnelPropertiesSplit = false;
 
     if (useMv) {
       const mv = this.buildFunnelCteFromMv({
@@ -1501,10 +1656,15 @@ export class FunnelService {
         // pre-qualify their event columns with `events.`.
         expectProfilesFinalJoin: anyFilterOnProfile || anyBreakdownOnProfile,
         audiencePredicate,
+        additionalSelectsStep:
+          breakdownStep !== undefined && breakdownStep < eventSeries.length
+            ? breakdownStep
+            : undefined,
       });
       funnelCte = built.query;
       firstTimeCtes = built.firstTimeCtes;
       traitCtes = built.traitCtes;
+      funnelPropertiesSplit = built.propertiesSplit;
     }
 
     if (anyFilterOnProfile || anyBreakdownOnProfile) {
@@ -1642,7 +1802,11 @@ export class FunnelService {
     })();
 
     const queries = [funnelQuery.toSQL()];
-    const funnelData = await funnelQuery.execute();
+    const funnelData = await funnelQuery
+      .logComment(
+        useMv ? undefined : funnelLogComment('funnel', funnelPropertiesSplit)
+      )
+      .execute();
     const funnelSeries = this.toSeries(funnelData, breakdowns, limit);
 
     const data = funnelSeries
@@ -1839,11 +2003,46 @@ export class FunnelService {
     // endDate. See the matching comment in getFunnelPropertySums.
     const escapedExtendedEnd = `addSeconds(toDateTime(${sqlstring.escape(endDate)}), ${funnelWindowSeconds})`;
 
+    // Breakdowns read the breakdown step's rows (argMaxIf), or every row in
+    // GROUP BY mode — mirrors timing_bd below.
+    const timingBdStep =
+      breakdownStep === undefined
+        ? undefined
+        : stepConditions[breakdownStep] !== undefined
+          ? breakdownStep
+          : 0;
+    const propertiesSplit = eventSeries
+      ? planFunnelPropertiesSplit({
+          eventSeries,
+          stepConditions,
+          allEventNames,
+          gatedReads: breakdowns.map((b) => ({
+            expr: getTraitBreakdownDescriptor(b.name)
+              ? ''
+              : getSelectPropertyKey(b.name),
+            step: timingBdStep,
+          })),
+        })
+      : null;
+    const eventsSource = propertiesSplit
+      ? buildSplitEventsSource({
+          plan: propertiesSplit,
+          projectId,
+          startDate,
+          endDate,
+          funnelWindowSeconds,
+          identifiedOnly: groupBy === 'profile_id',
+        })
+      : TABLE_NAMES.events;
+    const eventsTable = propertiesSplit
+      ? `${eventsSource} AS events`
+      : TABLE_NAMES.events;
+
     // Step 1 CTE (no breakdown columns — timing CTEs are entity-scoped)
     ctes.push(`step_1 AS (
       SELECT ${entityKey},
         min(created_at) as step_1_ts
-      FROM ${TABLE_NAMES.events}
+      FROM ${eventsTable}
       WHERE project_id = ${sqlstring.escape(projectId)}
         AND created_at BETWEEN toDateTime(${sqlstring.escape(startDate)}) AND toDateTime(${sqlstring.escape(endDate)})
         AND name IN (${nameList})
@@ -1860,7 +2059,7 @@ export class FunnelService {
         SELECT prev.${entityKey} as ${entityKey},
           min(e.created_at) as ${currCte}_ts
         FROM ${prevCte} prev
-        JOIN ${TABLE_NAMES.events} e ON e.${entityKey} = prev.${entityKey}
+        JOIN ${eventsSource} e ON e.${entityKey} = prev.${entityKey}
         JOIN step_1 s1 ON s1.${entityKey} = prev.${entityKey}
         WHERE e.project_id = ${sqlstring.escape(projectId)}
           AND e.created_at BETWEEN toDateTime(${sqlstring.escape(startDate)}) AND ${escapedExtendedEnd}
@@ -1959,7 +2158,7 @@ export class FunnelService {
       ctes.push(`timing_bd AS (
         SELECT e.${entityKey} AS ${entityKey}
           ${bdExprs.length > 0 ? `, ${bdExprs.join(', ')}` : ''}
-        FROM ${TABLE_NAMES.events} AS e
+        FROM ${eventsSource} AS e
           ${traitJoins}
         WHERE e.project_id = ${sqlstring.escape(projectId)}
           AND e.created_at BETWEEN toDateTime(${sqlstring.escape(startDate)}) AND ${escapedExtendedEnd}
@@ -2008,6 +2207,7 @@ export class FunnelService {
 
     const rows = await chQuery<Record<string, any>>(sql, {
       session_timezone: timezone,
+      log_comment: funnelLogComment('funnel-timing', propertiesSplit !== null),
     });
 
     if (breakdowns.length === 0) {
@@ -2675,11 +2875,54 @@ export class FunnelService {
     });
     const eligibilityFilter = eligibilityClause ? `AND ${eligibilityClause}` : '';
 
+    // The summed property is read on the last step's rows; breakdowns on the
+    // breakdown step's rows (argMaxIf) or every row (GROUP BY) — mirrors
+    // prop_vals and prop_bd below.
+    const propBdStep =
+      breakdownStep === undefined
+        ? undefined
+        : stepConditions[breakdownStep] !== undefined
+          ? breakdownStep
+          : 0;
+    const propertiesSplit =
+      eventSeries && eventSeries.length === stepConditions.length
+        ? planFunnelPropertiesSplit({
+            eventSeries,
+            stepConditions,
+            allEventNames,
+            gatedReads: [
+              {
+                expr: getSelectPropertyKey(propertyKey),
+                step: stepConditions.length - 1,
+              },
+              ...breakdowns.map((b) => ({
+                expr: getTraitBreakdownDescriptor(b.name)
+                  ? ''
+                  : getSelectPropertyKey(b.name),
+                step: propBdStep,
+              })),
+            ],
+          })
+        : null;
+    const eventsSource = propertiesSplit
+      ? buildSplitEventsSource({
+          plan: propertiesSplit,
+          projectId,
+          startDate,
+          endDate,
+          funnelWindowSeconds,
+          identifiedOnly: groupBy === 'profile_id',
+        })
+      : TABLE_NAMES.events;
+    const eventsTable = propertiesSplit
+      ? `${eventsSource} AS events`
+      : TABLE_NAMES.events;
+
     // Step 1 CTE — stays anchored to the report window.
     ctes.push(`step_1 AS (
       SELECT ${entityKey},
         min(created_at) as step_1_ts
-      FROM ${TABLE_NAMES.events}
+      FROM ${eventsTable}
       WHERE project_id = ${sqlstring.escape(projectId)}
         AND created_at BETWEEN toDateTime(${sqlstring.escape(startDate)}) AND toDateTime(${sqlstring.escape(endDate)})
         AND name IN (${nameList})
@@ -2698,7 +2941,7 @@ export class FunnelService {
         SELECT prev.${entityKey} as ${entityKey},
           min(e.created_at) as ${currCte}_ts
         FROM ${prevCte} prev
-        JOIN ${TABLE_NAMES.events} e ON e.${entityKey} = prev.${entityKey}
+        JOIN ${eventsSource} e ON e.${entityKey} = prev.${entityKey}
         JOIN step_1 s1 ON s1.${entityKey} = prev.${entityKey}
         WHERE e.project_id = ${sqlstring.escape(projectId)}
           AND e.created_at BETWEEN toDateTime(${sqlstring.escape(startDate)}) AND ${escapedExtendedEnd}
@@ -2781,7 +3024,7 @@ export class FunnelService {
       ctes.push(`prop_bd AS (
         SELECT e.${entityKey} AS ${entityKey}
           ${bdExprs.length > 0 ? `, ${bdExprs.join(', ')}` : ''}
-        FROM ${TABLE_NAMES.events} AS e
+        FROM ${eventsSource} AS e
           ${traitJoins}
         WHERE e.project_id = ${sqlstring.escape(projectId)}
           AND e.created_at BETWEEN toDateTime(${sqlstring.escape(startDate)}) AND ${escapedExtendedEnd}
@@ -2803,7 +3046,7 @@ export class FunnelService {
           e.created_at = ls.${lastStepCte}_ts AND (${lastStepCondition})
         ) as prop_value
       FROM ${lastStepCte} ls
-      JOIN ${TABLE_NAMES.events} e ON e.${entityKey} = ls.${entityKey}
+      JOIN ${eventsSource} e ON e.${entityKey} = ls.${entityKey}
       WHERE e.project_id = ${sqlstring.escape(projectId)}
         AND e.created_at BETWEEN toDateTime(${sqlstring.escape(startDate)}) AND ${escapedExtendedEnd}
         AND e.name IN (${nameList})
@@ -2836,6 +3079,7 @@ export class FunnelService {
 
     const rows = await chQuery<Record<string, any>>(sql, {
       session_timezone: timezone,
+      log_comment: funnelLogComment('funnel-props', propertiesSplit !== null),
     });
 
     if (breakdowns.length === 0) {

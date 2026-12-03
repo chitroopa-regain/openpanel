@@ -492,7 +492,10 @@ describe('FunnelService.getFunnelPropertySums', () => {
     });
 
     const [, settings] = mocks.chQuery.mock.calls.at(-1) ?? [];
-    expect(settings).toEqual({ session_timezone: 'Asia/Calcutta' });
+    expect(settings).toEqual({
+      session_timezone: 'Asia/Calcutta',
+      log_comment: 'funnel-props:v1',
+    });
   });
 
   it('qualifies only the outer event columns when step conditions contain trait subqueries', async () => {

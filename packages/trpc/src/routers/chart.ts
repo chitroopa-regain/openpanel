@@ -29,6 +29,7 @@ import {
   cohortBucketPredicate,
   onlyReportEvents,
   qualifyFunnelCondition,
+  funnelLogComment,
   resolveCohortFilters,
   resolveCohortsForBreakdown,
   resolveSeriesForFunnel,
@@ -2948,6 +2949,7 @@ export const chartRouter = createTRPCRouter({
         query: funnelCte,
         firstTimeCtes,
         traitCtes,
+        propertiesSplit,
       } = funnelService.buildFunnelCte({
         projectId,
         startDate,
@@ -2963,6 +2965,13 @@ export const chartRouter = createTRPCRouter({
         // buildFunnelCte attaches this mode-dependently (session semi-join vs
         // profile predicate), exactly as the funnel query does.
         audiencePredicate: drillCohortPredicate,
+        // The argMaxIf breakdown selects above read only this step's rows.
+        additionalSelectsStep:
+          breakdownStepIdx !== undefined &&
+          breakdownStepIdx >= 0 &&
+          breakdownStepIdx < stepConditions.length
+            ? breakdownStepIdx
+            : undefined,
       });
 
       if (allProfileFields.length > 0) {
@@ -3042,7 +3051,9 @@ export const chartRouter = createTRPCRouter({
       // when passing IDs to the next query
       query.limit(1000);
 
-      const profileIdsResult = (await query.execute()) as {
+      const profileIdsResult = (await query
+        .logComment(funnelLogComment('funnel-drill', propertiesSplit))
+        .execute()) as {
         profile_id: string;
       }[];
 

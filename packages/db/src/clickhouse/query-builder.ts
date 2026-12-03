@@ -58,6 +58,7 @@ export class Query<T = any> {
   private _offset?: number;
   private _final = false;
   private _settings: Record<string, string> = {};
+  private _logComment?: string;
   private _ctes: CTE[] = [];
   private _joins: {
     type: JoinType;
@@ -249,6 +250,12 @@ export class Query<T = any> {
   }
 
   // Settings
+  /** Sent as the log_comment setting with execute(); not part of the SQL. */
+  logComment(comment: string | undefined): this {
+    this._logComment = comment;
+    return this;
+  }
+
   settings(settings: Record<string, string>): this {
     Object.assign(this._settings, settings);
     return this;
@@ -552,6 +559,7 @@ export class Query<T = any> {
       query,
       clickhouse_settings: {
         session_timezone: this.timezone,
+        ...(this._logComment ? { log_comment: this._logComment } : {}),
       },
     });
     const json = await result.json<T>();
